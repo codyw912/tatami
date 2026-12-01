@@ -76,6 +76,17 @@ pub fn screen_locked() bool {
     return c.CFBooleanGetValue(value) != 0;
 }
 
+/// Whether the window server still has the window. Only when it does not is an element
+/// that reads as invalid a window that is gone. Elements read as invalid while the screen
+/// is locked, and can before the session reads as locked: closing the lid on a dock once
+/// let go of every window (macOS 27.2). Asked on failures only.
+pub fn window_listed(id: u32) bool {
+    const list = c.CGWindowListCopyWindowInfo(c.window_list_including_window, id);
+    if (list == null) return true;
+    defer c.CFRelease(list);
+    return c.CFArrayGetCount(list) > 0;
+}
+
 /// The process that holds Secure Input, 0 when nobody does, -1 when it cannot be told.
 /// While it is held, macOS delivers no hot key that is a character key with only option
 /// and shift: the key types its character instead.
