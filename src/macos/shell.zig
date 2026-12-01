@@ -422,7 +422,7 @@ fn perform_set_frame(id: u32, pid: i32, frame: Rect) void {
                 if (app_find(pid)) |app| app.hung_batch = batch;
                 followup_push(.{ .app_unresponsive = pid });
             },
-            error.Invalid => if (!ax.screen_locked()) {
+            error.Invalid => if (!ax.window_listed(id)) {
                 window_forget(id);
                 followup_push(.{ .window_destroyed = id });
             },
@@ -757,7 +757,7 @@ fn frames_resync() void {
 fn frame_report(window: *ShellWindow, by_user: bool) void {
     const id = window.id;
     const frame = ax.frame_get(window.element) catch |err| {
-        if (err == error.Invalid and !ax.screen_locked()) {
+        if (err == error.Invalid and !ax.window_listed(id)) {
             window_forget(id);
             dispatch(.{ .window_destroyed = id });
         }

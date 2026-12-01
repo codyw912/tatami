@@ -174,6 +174,7 @@ pub extern "c" fn _AXUIElementGetWindow(element: Ref, window: *CGWindowID) AXErr
 // CoreGraphics.
 
 pub const window_list_on_screen_only: u32 = 1;
+pub const window_list_including_window: u32 = 8;
 pub const window_list_exclude_desktop: u32 = 16;
 
 pub extern "c" fn CGGetActiveDisplayList(max: u32, displays: [*]CGDirectDisplayID, count: *u32) i32;

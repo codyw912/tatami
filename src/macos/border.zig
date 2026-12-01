@@ -153,8 +153,7 @@ fn layer_style(style: Style) void {
 
 /// The level macOS keeps the window at: 0 for an ordinary one, more for one that floats.
 fn window_level(id: u32) isize {
-    const window_list_including_window: u32 = 8;
-    const list = c.CGWindowListCopyWindowInfo(window_list_including_window, id);
+    const list = c.CGWindowListCopyWindowInfo(c.window_list_including_window, id);
     if (list == null) return 0;
     defer c.CFRelease(list);
     if (c.CFArrayGetCount(list) < 1) return 0;
