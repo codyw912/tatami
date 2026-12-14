@@ -183,6 +183,7 @@ const LineError = error{
     TooManyRules,
     BadGap,
     BadBorder,
+    BadOccludeParked,
     BadRule,
     BadAction,
     BadMode,
@@ -199,6 +200,7 @@ pub const Config = struct {
     border_radius: i32,
     /// 0xAARRGGBB.
     border_color: u32,
+    occlude_parked: bool,
     bindings: [bindings_max]Binding,
     bindings_count: u32,
     rules: [rules_max]Rule,
@@ -214,6 +216,7 @@ pub const Config = struct {
         config.border_width = 0;
         config.border_radius = 0;
         config.border_color = 0xff4c7899;
+        config.occlude_parked = false;
         config.bindings_count = 0;
         config.rules_count = 0;
         config.strings = .{};
@@ -334,6 +337,14 @@ pub const Config = struct {
         const rest = command.trim(line[space..]);
         if (std.mem.eql(u8, directive, "gap")) return config.load_gap(rest);
         if (std.mem.eql(u8, directive, "border")) return config.load_border(rest);
+        if (std.mem.eql(u8, directive, "occlude-parked")) {
+            if (std.mem.eql(u8, rest, "on")) {
+                config.occlude_parked = true;
+            } else if (std.mem.eql(u8, rest, "off")) {
+                config.occlude_parked = false;
+            } else return error.BadOccludeParked;
+            return;
+        }
         if (std.mem.eql(u8, directive, "bind")) return config.load_binding(rest);
         if (std.mem.eql(u8, directive, "rule")) return config.load_rule(rest);
         return error.UnknownDirective;
@@ -608,6 +619,19 @@ test "a bad file reports every bad line and loads nothing partially" {
     try testing.expect(std.mem.indexOf(u8, report, "line 7: BadAction") != null);
     try testing.expect(std.mem.indexOf(u8, report, "line 8") == null);
     try testing.expect(std.mem.indexOf(u8, report, "line 1:") == null);
+}
+
+test "reloading without occlude-parked stops covering windows" {
+    var config: Config = undefined;
+    var buffer: [256]u8 = undefined;
+    var diagnostics = stdx.Text.init(&buffer);
+    try testing.expect(config.load("occlude-parked on", &diagnostics));
+    try testing.expect(config.occlude_parked);
+    try testing.expect(config.load("border width 2", &diagnostics));
+    try testing.expect(!config.occlude_parked);
+    try testing.expect(config.load("occlude-parked on\nocclude-parked off", &diagnostics));
+    try testing.expect(!config.occlude_parked);
+    try testing.expect(!config.load("occlude-parked on extra", &diagnostics));
 }
 
 test "the border of the focused window" {

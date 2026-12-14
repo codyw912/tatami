@@ -7,24 +7,30 @@
 //!
 //! The window server draws nothing for an application whose activation policy is
 //! prohibited, which is what a binary outside an app bundle gets, so tatami becomes an
-//! accessory application (no Dock icon, no menu bar) the first time it shows a border.
-//! A window made with SkyLight directly, as JankyBorders makes one, stays empty the same
-//! way.
+//! accessory application (no Dock icon, no menu bar) the first time it shows a border or
+//! a cover. A window made with SkyLight directly, as JankyBorders makes one, stays empty
+//! the same way.
+//!
+//! Opaque, nonactivating panels can also cover the exposed edges of parked windows.
 const std = @import("std");
 const assert = std.debug.assert;
 const c = @import("c.zig");
 const geometry = @import("../geometry.zig");
+const parking = @import("../parking.zig");
 
 const Ref = c.Ref;
 const Rect = geometry.Rect;
 
 const style_mask_borderless: usize = 0;
+const style_mask_nonactivating_panel: usize = 1 << 7;
 const backing_buffered: usize = 2;
 const order_above: isize = 1;
 /// Can join all spaces, stationary in Mission Control, left out of window cycling.
 const collection_behavior: usize = (1 << 0) | (1 << 4) | (1 << 6);
 const animation_behavior_none: isize = 2;
 const activation_policy_accessory: isize = 1;
+/// Above normal and floating windows (0 and 3), below the Dock and menu bar.
+const cover_level: isize = 4;
 
 pub const Style = struct {
     width: i32,
@@ -49,6 +55,12 @@ var layer: Ref = null;
 var shown: Shown = .{};
 /// The style the layer was last given, which outlives the border being hidden.
 var styled: Style = .{ .width = 0, .radius = 0, .color = 0 };
+
+const Cover = struct {
+    panel: Ref = null,
+    frame: Rect = Rect.zero,
+};
+var covers: [parking.covers_max]Cover = @splat(.{});
 
 fn sel(name: [*:0]const u8) Ref {
     return c.sel_registerName(name);
@@ -86,35 +98,42 @@ fn send_frame(object: Ref, frame: c.CGRect) void {
     function(object, sel("setFrame:display:"), frame, true);
 }
 
-fn window_create() bool {
-    assert(window == null);
-    const pool = c.objc_autoreleasePoolPush();
-    defer c.objc_autoreleasePoolPop(pool);
+/// Common setup for the border and covers. The caller holds an autorelease pool.
+fn window_new(class: [*:0]const u8, style_mask: usize) Ref {
     const application = c.send(c.objc_getClass("NSApplication"), "sharedApplication");
     send_int(application, "setActivationPolicy:", activation_policy_accessory);
     const init: *const fn (Ref, Ref, c.CGRect, usize, usize, bool) callconv(.c) Ref =
         @ptrCast(&c.objc_msgSend);
-    const allocated = c.send(c.objc_getClass("NSWindow"), "alloc");
+    const allocated = c.send(c.objc_getClass(class), "alloc");
     const rect = c.CGRect{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = 1, .height = 1 } };
     const created = init(
         allocated,
         sel("initWithContentRect:styleMask:backing:defer:"),
         rect,
-        style_mask_borderless,
+        style_mask,
         backing_buffered,
         false,
     );
-    if (created == null) {
-        std.debug.print("tatami: no border: NSWindow refused\n", .{});
-        return false;
-    }
+    if (created == null) return null;
     send_bool(created, "setReleasedWhenClosed:", false);
-    send_bool(created, "setOpaque:", false);
-    send_ref(created, "setBackgroundColor:", c.send(c.objc_getClass("NSColor"), "clearColor"));
     send_bool(created, "setIgnoresMouseEvents:", true);
     send_bool(created, "setHasShadow:", false);
     send_int(created, "setAnimationBehavior:", animation_behavior_none);
     send_int(created, "setCollectionBehavior:", @intCast(collection_behavior));
+    return created;
+}
+
+fn window_create() bool {
+    assert(window == null);
+    const pool = c.objc_autoreleasePoolPush();
+    defer c.objc_autoreleasePoolPop(pool);
+    const created = window_new("NSWindow", style_mask_borderless);
+    if (created == null) {
+        std.debug.print("tatami: no border: NSWindow refused\n", .{});
+        return false;
+    }
+    send_bool(created, "setOpaque:", false);
+    send_ref(created, "setBackgroundColor:", c.send(c.objc_getClass("NSColor"), "clearColor"));
     const view = c.send(created, "contentView");
     send_bool(view, "setWantsLayer:", true);
     const view_layer = c.send(view, "layer");
@@ -165,17 +184,26 @@ fn window_level(id: u32) isize {
     return level;
 }
 
-fn frame_set(frame: Rect) void {
-    // AppKit counts y up from the bottom of the main display.
-    const primary = c.CGDisplayBounds(c.CGMainDisplayID());
+/// The height of the main display, from whose bottom AppKit counts y up.
+fn primary_height() f64 {
+    return c.CGDisplayBounds(c.CGMainDisplayID()).size.height;
+}
+
+/// frame, in screen coordinates with y down from the top of the main display, as AppKit
+/// takes it.
+fn frame_appkit(frame: Rect, primary: f64) c.CGRect {
     const h: f64 = @floatFromInt(frame.h);
-    send_frame(window, .{
+    return .{
         .origin = .{
             .x = @floatFromInt(frame.x),
-            .y = primary.size.height - @as(f64, @floatFromInt(frame.y)) - h,
+            .y = primary - @as(f64, @floatFromInt(frame.y)) - h,
         },
         .size = .{ .width = @floatFromInt(frame.w), .height = h },
-    });
+    };
+}
+
+fn frame_set(frame: Rect) void {
+    send_frame(window, frame_appkit(frame, primary_height()));
 }
 
 /// Shows the border around the window target, whose frame is frame, or moves it there.
@@ -214,4 +242,48 @@ pub fn hide() void {
 /// The window the border is around, 0 when it shows none.
 pub fn target_shown() u32 {
     return shown.target;
+}
+
+fn cover_create() Ref {
+    const pool = c.objc_autoreleasePoolPush();
+    defer c.objc_autoreleasePoolPop(pool);
+    const created = window_new(
+        "NSPanel",
+        style_mask_borderless | style_mask_nonactivating_panel,
+    );
+    if (created == null) {
+        std.debug.print("tatami: no cover: NSPanel refused\n", .{});
+        return null;
+    }
+    send_bool(created, "setOpaque:", true);
+    const color = c.send(c.objc_getClass("NSColor"), "darkGrayColor");
+    send_ref(created, "setBackgroundColor:", color);
+    // A panel hides whenever its application is not active, and tatami never is.
+    send_bool(created, "setHidesOnDeactivate:", false);
+    send_int(created, "setLevel:", cover_level);
+    return created;
+}
+
+/// Set frames again when displays change: the primary height may have changed, or
+/// AppKit may have moved a panel to a different display.
+pub fn cover_parked(frames: *const [parking.covers_max]Rect, displays_changed: bool) void {
+    var changed = false;
+    var primary: ?f64 = null;
+    for (&covers, frames) |*cover, frame| {
+        if (frame.h == 0) {
+            if (cover.frame.h == 0) continue;
+            send_ref(cover.panel, "orderOut:", null);
+        } else {
+            if (!displays_changed and frame.eql(cover.frame)) continue;
+            if (cover.panel == null) cover.panel = cover_create() orelse continue;
+            if (primary == null) primary = primary_height();
+            send_frame(cover.panel, frame_appkit(frame, primary.?));
+            if (cover.frame.h == 0 or displays_changed) {
+                _ = c.send(cover.panel, "orderFrontRegardless");
+            }
+        }
+        cover.frame = frame;
+        changed = true;
+    }
+    if (changed) flush();
 }

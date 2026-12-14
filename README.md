@@ -139,6 +139,15 @@ hides while the window is dragged, minimized, hidden, in native fullscreen or on
 workspace that does not show. tatami becomes an accessory application to show it (no Dock
 icon, no menu bar), because macOS draws nothing for a bare binary's windows.
 
+## Parked windows
+
+macOS keeps a thin strip of each parked window on screen. Some apps keep drawing as
+long as that strip is visible. To cover it, add `occlude-parked on` to `tatami.conf`
+and run `tatami reload`. The cover is an opaque, one-point-wide strip at the display
+edge. Clicks pass through it. It works with or without a focus border and leaves the
+app free to decide when to pause drawing. Remove the line or use `occlude-parked off`
+(the default) to turn it off.
+
 ## What it does not do
 
 - No opacity, topmost or picture-in-picture: those need SIP disabled. The border of the

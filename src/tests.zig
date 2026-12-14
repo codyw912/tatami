@@ -2,6 +2,7 @@
 test {
     _ = @import("stdx.zig");
     _ = @import("geometry.zig");
+    _ = @import("parking.zig");
     _ = @import("tree.zig");
     _ = @import("command.zig");
     _ = @import("config.zig");

@@ -8,6 +8,7 @@ const c = @import("c.zig");
 const ax = @import("ax.zig");
 const ipc = @import("ipc.zig");
 const border = @import("border.zig");
+const parking = @import("../parking.zig");
 const stdx = @import("../stdx.zig");
 const geometry = @import("../geometry.zig");
 const command = @import("../command.zig");
@@ -209,6 +210,7 @@ fn followup_pop() ?Followup {
 fn dispatch(event: Event) void {
     assert(!dispatching);
     dispatching = true;
+    const was_covering = engine.config.occlude_parked;
     process(event);
     var rounds: u32 = 0;
     while (followup_pop()) |followup| : (rounds += 1) {
@@ -227,6 +229,10 @@ fn dispatch(event: Event) void {
     }
     dispatching = false;
     border_refresh(event != .tick);
+    // Frame acknowledgements above include any title-bar lift imposed by macOS.
+    if (engine.config.occlude_parked or was_covering) {
+        border.cover_parked(&parking.covers(&engine), event == .monitors_changed);
+    }
     timer_rearm();
 }
 
