@@ -127,13 +127,6 @@ fn in_view(os: *const sim.Simulator, frame: Rect) bool {
 
 // The part of the shell: what it writes at a quit and what it reports at a start.
 
-fn app_runs(os: *sim.Simulator, pid: i32) bool {
-    for (&os.apps) |*app| {
-        if (app.pid == pid) return true;
-    }
-    return false;
-}
-
 /// Writes the state file, as the shell does when something changed and before the
 /// window manager goes.
 fn write_down(os: *sim.Simulator) void {
@@ -141,13 +134,7 @@ fn write_down(os: *sim.Simulator) void {
     for (&os.windows, &frames_before) |*window, *frame| frame.* = window.frame;
     var bytes: [state_module.bytes_max]u8 = undefined;
     var text = stdx.Text.init(&bytes);
-    state_module.print(&text, os.engine);
-    // Windows of the last run that were not reported yet keep their line for as long
-    // as their application runs.
-    for (left.windows_slice()) |window| {
-        if (os.engine.window_find(window.id) != null or !app_runs(os, window.pid)) continue;
-        state_module.window_print(&text, window);
-    }
+    state_module.print(&text, os.engine, &left);
     // Nothing is written while every display is asleep: the file stays as it was.
     const content = text.slice();
     if (content.len == 0 or text.truncated) return;
@@ -198,7 +185,7 @@ fn report_app(os: *sim.Simulator, pid: i32, answers: bool) void {
             .minimized = window.minimized or hidden,
             .fullscreen = window.fullscreen or window.id == fullscreen,
             .tab_of = tab_peer(os, window.id, window.tab_group),
-            .adopted = true,
+            .adopted = os.engine.adopting or os.engine.awaiting_window(window.id, window.pid),
         } });
     }
 }
@@ -897,6 +884,33 @@ test "a window whose application reports it late still returns to its tile" {
     try expect_unmoved(os);
     try testing.expect(layout_same(&first, &second, 0));
     try testing.expectEqual(@as(u32, 0), second.memories_count);
+}
+
+test "a rescan after an empty window list recovers only outstanding startup windows" {
+    const os = desk("");
+    const zed = os.app_launch("Zed", "dev.zed.Zed");
+    const slack = os.app_launch("Slack", "com.tinyspeck.slackmacgap");
+    const a = open(os, zed, .{});
+    const b = open(os, slack, .{});
+    os.settle();
+    os.command_run("label chat");
+    os.command_run("send 3");
+    os.settle();
+    quit(os);
+    start(os, &second, .{ .slow = slack });
+    os.advance(500);
+    try testing.expect(second.window_find(b) == null);
+    try testing.expect(!second.awaiting_window(b, zed));
+    os.command_run("label editor");
+    report_app(os, slack, true);
+    report_app(os, zed, true);
+    os.settle();
+    try testing.expectEqual(@as(u8, 2), known(b).workspace);
+    try testing.expectEqualStrings("chat", known(b).label.slice());
+    try testing.expectEqualStrings("editor", known(a).label.slice());
+    try testing.expect(!second.awaiting_window(b, slack));
+    try testing.expectEqual(a, second.focused_window);
+    try testing.expect(!in_view(os, frame_of(b)));
 }
 
 test "after a crash the parked windows are found on their workspaces and nothing moves" {

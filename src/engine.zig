@@ -923,6 +923,13 @@ pub const Engine = struct {
         return null;
     }
 
+    /// A startup window reported after the application's first scan. Once it has
+    /// been seen, a new window reusing its id must not inherit its place.
+    pub fn awaiting_window(engine: *Engine, id: WindowId, pid: i32) bool {
+        const memory = engine.memory_find(id) orelse return false;
+        return memory.pid == pid;
+    }
+
     fn memory_drop(engine: *Engine, id: WindowId) void {
         const memory = engine.memory_find(id) orelse return;
         engine.memories_count -= 1;

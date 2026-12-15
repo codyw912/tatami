@@ -56,14 +56,16 @@ const config_bytes_max: usize = 64 * 1024;
 /// above its border: the border is ordered above it again after this long.
 const border_reorder_ms: u64 = 120;
 
-/// True while the applications that were already running are being picked up.
-var adopting: bool = false;
+/// Startup needs a full adoption, once. A later unlock must find windows without
+/// rebuilding the layouts of the ones we already follow.
+const Scan = enum { startup, unlock, none };
+var scan_pending: Scan = .startup;
 
 const ShellApp = struct {
     pid: i32 = 0,
     element: Ref = null,
     observer: Ref = null,
-    /// Applications are not ready for Accessibility the moment they launch.
+    /// Retry observation at launch, or recheck a ready app missing saved windows.
     retry_at_ms: u64 = 0,
     retries: u8 = 0,
     ready: bool = false,
@@ -278,7 +280,9 @@ fn process(event: Event) void {
         if (verbose) trace_effect(effect, c.now_us() - before_us);
     }
     enhanced_restore();
-    if (engine.revision != state_revision and state_dirty_at_ms == 0 and !quit_requested) {
+    if (scan_pending != .startup and engine.revision != state_revision and
+        state_dirty_at_ms == 0 and !quit_requested)
+    {
         state_dirty_at_ms = c.now_ms() + state_debounce_ms;
     }
     if (verbose and count > 0) log("   {d} effects in {d} us", .{ count, c.now_us() - started_us });
@@ -633,6 +637,7 @@ fn window_discover(app: *ShellApp, element: Ref) Discovery {
     const title = ax.string_get(element, ax.names.title, &title_buffer);
     const shown = if (own_fullscreen) "own fullscreen" else @tagName(kind);
     log("window {d} pid={d} {s} '{s}'", .{ id, app.pid, shown, title });
+    const adopted = app.adopted or engine.awaiting_window(id, app.pid);
     dispatch(.{ .window_appeared = .{
         .id = id,
         .pid = app.pid,
@@ -643,8 +648,8 @@ fn window_discover(app: *ShellApp, element: Ref) Discovery {
         .minimized = app.hidden or ax.bool_get(element, ax.names.minimized),
         .fullscreen = own_fullscreen or ax.bool_get(element, ax.names.fullscreen),
         .tab_of = tab_leader(app.pid, id, frame),
-        .adopted = app.adopted,
-        .workspace = if (app.adopted) left.window_find(id, app.pid) else null,
+        .adopted = adopted,
+        .workspace = if (adopted) left.window_find(id, app.pid) else null,
     } });
     return .tracked;
 }
@@ -1002,7 +1007,7 @@ fn app_add(pid: i32) void {
     app.* = .{
         .pid = pid,
         .element = c.AXUIElementCreateApplication(pid),
-        .adopted = adopting,
+        .adopted = engine.adopting,
     };
     log("app {d} {s} ({s})", .{ pid, details.name, details.bundle });
     dispatch(.{ .app_launched = .{ .pid = pid, .name = details.name, .bundle = details.bundle } });
@@ -1117,7 +1122,15 @@ fn apps_reap() void {
     }
 }
 
-fn apps_adopt() void {
+/// Ask a ready application for windows without changing its observers or taking
+/// an absence from the list as evidence that a window closed.
+fn windows_rescan(app: *ShellApp) void {
+    const list = ax.copy(app.element, ax.names.windows) catch return;
+    defer c.CFRelease(list);
+    windows_scan(app, list);
+}
+
+fn apps_scan(initial: bool) void {
     const pool = c.objc_autoreleasePoolPush();
     defer c.objc_autoreleasePoolPop(pool);
     const workspace = c.send(c.objc_getClass("NSWorkspace"), "sharedWorkspace");
@@ -1131,16 +1144,41 @@ fn apps_adopt() void {
         pids[pids_count] = @intCast(c.send_integer(app, "processIdentifier"));
         pids_count += 1;
     }
-    adopting = true;
-    dispatch(.{ .adoption = .begin });
-    for (pids[0..pids_count]) |pid| app_add(pid);
-    dispatch(.{ .adoption = .end });
-    adopting = false;
+    if (initial) dispatch(.{ .adoption = .begin });
+    for (pids[0..pids_count]) |pid| {
+        const app = app_find(pid) orelse {
+            app_add(pid);
+            continue;
+        };
+        // An application may have exhausted its retries at the password prompt,
+        // or successfully reported an empty list. Neither will send a creation
+        // notice for a window it had all along.
+        if (!app.ready) {
+            app.retries = 0;
+            app_observe(app);
+            continue;
+        }
+        windows_rescan(app);
+    }
+    if (initial) dispatch(.{ .adoption = .end });
+    focus_notify();
+
+    // AX can answer successfully before all windows are available. Ask only
+    // their owners once more: a window on another Space may never turn up.
+    if (engine.memories_count == 0) return;
+    const retry = c.now_ms() + usable_recheck_ms;
+    for (engine.memories[0..engine.memories_count]) |*memory| {
+        const app = app_find(memory.pid) orelse continue;
+        if (app.ready) app.retry_at_ms = retry;
+    }
+    timer_rearm();
 }
 
 fn carbon_app_event(call: Ref, event: Ref, context: ?*anyopaque) callconv(.c) i32 {
     _ = call;
     _ = context;
+    // The startup scan takes a fresh snapshot, including launches while locked.
+    if (scan_pending == .startup) return 0;
     var psn: c.ProcessSerialNumber = undefined;
     const status = c.GetEventParameter(
         event,
@@ -1238,6 +1276,24 @@ fn display_identity(id: c.CGDirectDisplayID, taken: []const engine_module.Monito
     unreachable;
 }
 
+/// A lit display at the password prompt is not enough, nor is an unlock before
+/// the displays wake. Keep the scan pending until both are ready.
+fn desktop_refresh() void {
+    monitors_refresh();
+    if (scan_pending == .none or monitors_dirty_at_ms != 0 or
+        engine.monitors_count == 0 or ax.screen_locked()) return;
+    const initial = scan_pending == .startup;
+    scan_pending = .none;
+    if (initial) state_read();
+    apps_scan(initial);
+    if (initial) {
+        std.debug.print(
+            "tatami: managing {d} windows on {d} monitors\n",
+            .{ windows_count(), engine.monitors_count },
+        );
+    }
+}
+
 /// Reads the displays and tells the engine when they are not what it was told last.
 fn monitors_refresh() void {
     var list: [engine_module.monitors_max]engine_module.MonitorInfo = undefined;
@@ -1275,7 +1331,8 @@ fn system_changed(
     _ = user_info;
     const now = c.now_ms();
     if (@intFromPtr(observer) == observer_unlocked) {
-        // macOS may have moved windows while the screen was locked; go over all of them.
+        // macOS may have moved windows or missed creation notices while locked.
+        if (scan_pending == .none) scan_pending = .unlock;
         monitors_force = true;
         monitors_dirty_at_ms = now + unlock_settle_ms;
         secure_input_check();
@@ -1309,7 +1366,8 @@ fn display_changed(display: c.CGDirectDisplayID, flags: u32, info: ?*anyopaque) 
     _ = info;
     // Reconfiguration arrives as a burst of callbacks; act once it has gone quiet.
     monitors_force = true;
-    monitors_dirty_at_ms = c.now_ms() + monitors_debounce_ms;
+    // A display notification must not shorten the delay after unlock.
+    monitors_dirty_at_ms = @max(monitors_dirty_at_ms, c.now_ms() + monitors_debounce_ms);
     timer_rearm();
 }
 
@@ -1450,12 +1508,16 @@ fn timer_fired(fired: Ref, info: ?*anyopaque) callconv(.c) void {
     }
     const now = c.now_ms();
     for (&apps) |*app| {
-        if (app.pid != 0 and !app.ready and app.retry_at_ms != 0 and app.retry_at_ms <= now) {
+        if (app.pid == 0 or app.retry_at_ms == 0 or app.retry_at_ms > now) continue;
+        if (app.ready) {
+            app.retry_at_ms = 0;
+            if (scan_pending != .none or ax.screen_locked()) continue;
+            windows_rescan(app);
+        } else {
             app_observe(app);
-            // Focus it took while it could not answer went unheard: focused_window_id
-            // reads nothing for an application that is not ready.
-            if (app.ready) focus_notify();
         }
+        // Focus it took while it could not answer went unheard.
+        if (app.ready) focus_notify();
     }
     if (drag_poll_at_ms != 0 and drag_poll_at_ms <= now) {
         if (c.CGEventSourceButtonState(0, 0)) {
@@ -1471,14 +1533,15 @@ fn timer_fired(fired: Ref, info: ?*anyopaque) callconv(.c) void {
     }
     if (monitors_dirty_at_ms != 0 and monitors_dirty_at_ms <= now) {
         monitors_dirty_at_ms = 0;
-        monitors_refresh();
-        // Frames were not listened to meanwhile, and AppKit may yet correct itself.
-        frames_resync();
+        const initial = scan_pending == .startup;
+        desktop_refresh();
+        // The startup scan already read every frame.
+        if (!initial) frames_resync();
         monitors_recheck_at_ms = now + usable_recheck_ms;
     } else if (monitors_recheck_at_ms != 0 and monitors_recheck_at_ms <= now) {
         monitors_recheck_at_ms = if (monitors_recheck_again) now + usable_recheck_ms else 0;
         monitors_recheck_again = false;
-        monitors_refresh();
+        desktop_refresh();
     }
     probes_run(now);
     fullscreen_probes_run(now);
@@ -1521,7 +1584,7 @@ fn timer_rearm() void {
         if (window.id != 0 and at != 0 and (next == null or at < next.?)) next = at;
     }
     for (&apps) |*app| {
-        if (app.pid == 0 or app.ready or app.retry_at_ms == 0) continue;
+        if (app.pid == 0 or app.retry_at_ms == 0) continue;
         if (next == null or app.retry_at_ms < next.?) next = app.retry_at_ms;
     }
     const now = c.now_ms();
@@ -1722,16 +1785,11 @@ fn state_path(buffer: []u8, suffix: []const u8) [*:0]const u8 {
 /// reader never sees half of it.
 fn state_write() void {
     state_dirty_at_ms = 0;
+    if (scan_pending == .startup) return;
     state_revision = engine.revision;
     var bytes: [state_module.bytes_max]u8 = undefined;
     var text = stdx.Text.init(&bytes);
-    state_module.print(&text, &engine);
-    // Windows of the last run that have not been seen yet, such as those on another
-    // Space, keep their line for as long as their application runs.
-    for (left.windows_slice()) |window| {
-        if (engine.window_find(window.id) != null or app_find(window.pid) == null) continue;
-        state_module.window_print(&text, window);
-    }
+    state_module.print(&text, &engine, &left);
     const content = text.slice();
     if (content.len == 0 or text.truncated) return;
     if (std.mem.eql(u8, content, state_written[0..state_written_len])) return;
@@ -1851,20 +1909,11 @@ pub fn run() noreturn {
     // it, as under nohup, which is told by the signal being ignored already.
     if (c.signal(1, @intFromPtr(&signal_quit)) == c.sig_ign) _ = c.signal(1, c.sig_ign);
     for (&probes) |*probe| probe.* = .{};
-    monitors_refresh();
-    state_read();
-    apps_adopt();
-    focus_notify();
-    border_refresh(true);
-
+    // Subscribe before testing the lock so an unlock cannot fall between the two.
     events_install();
+    desktop_refresh();
     hot_keys_register();
     secure_input_check();
-
-    std.debug.print(
-        "tatami: managing {d} windows on {d} monitors\n",
-        .{ windows_count(), engine.monitors_count },
-    );
     _ = c.send(application, "run");
     c.exit(0);
 }

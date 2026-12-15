@@ -55,7 +55,7 @@ pub const State = struct {
 
 /// Writes what the engine knows. Nothing is written while every display is asleep: no
 /// workspace is showing then, and what was written before still holds.
-pub fn print(text: *stdx.Text, engine: *const Engine) void {
+pub fn print(text: *stdx.Text, engine: *Engine, previous: *const State) void {
     if (engine.monitors_count == 0) return;
     text.append(header ++ "\n");
     var workspaces: [engine_module.workspaces_max]WorkspaceMemory = undefined;
@@ -64,9 +64,16 @@ pub fn print(text: *stdx.Text, engine: *const Engine) void {
     var windows: [engine_module.windows_max]WindowMemory = undefined;
     const windows_count = engine.windows_remember(&windows);
     for (windows[0..windows_count]) |window| window_print(text, window);
+    // An application may not have answered yet. Keep the original record, including
+    // its place in the tree, only until the window turns up or the application quits.
+    for (previous.windows_slice()) |window| {
+        if (!engine.awaiting_window(window.id, window.pid)) continue;
+        if (engine.adopting and engine.window_find(window.id) != null) continue;
+        window_print(text, window);
+    }
 }
 
-pub fn window_print(text: *stdx.Text, window: WindowMemory) void {
+fn window_print(text: *stdx.Text, window: WindowMemory) void {
     record_print(text, "window", window);
 }
 
