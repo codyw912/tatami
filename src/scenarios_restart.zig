@@ -1182,6 +1182,27 @@ test "a quit while the displays sleep still brings the hidden windows back into 
     try testing.expectEqual(@as(u8, 0), second.workspace_current());
 }
 
+test "another restart before wake preserves the session when no application answered" {
+    const os = desk("");
+    os.command_run("toggle accordion");
+    const a, const b = asleep_desk(os);
+    const previous = file;
+    const previous_len = file_len;
+    const pid = os.window_find(a).?.pid;
+
+    // At the lock screen a process can be there but report none of its windows.
+    start(os, &second, .{ .asleep = true, .slow = pid });
+    write_down(os);
+    try testing.expectEqualSlices(u8, previous[0..previous_len], file[0..file_len]);
+    quit(os);
+    start(os, &first, .{});
+    os.settle();
+    try testing.expect(first.workspaces[0].accordion);
+    try testing.expectEqual(a, first.focused_window);
+    try testing.expectEqual(@as(u8, 1), known(b).workspace);
+    try testing.expect(!in_view(os, frame_of(b)));
+}
+
 test "a start while the displays sleep finds every window again when they wake" {
     const os = desk("");
     const a, const b = asleep_desk(os);
